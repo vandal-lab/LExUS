@@ -1,0 +1,178 @@
+# LExUS on STU: outlier-exposure fine-tuning of Mask4Former3D trained on inliers only.
+# All paths are relative to the repository root (see README, "Data setup").
+
+general:
+  mode: train                                  # train | validate | test
+  seed: 3
+  # train: the STU checkpoint to fine-tune; validate/test: the checkpoint to evaluate
+  ckpt_path: checkpoints/mask4former_inliers.ckpt
+  experiment_name: ${now:%Y-%m-%d_%H%M%S}
+  save_dir: saved/${general.experiment_name}
+  val_num_samples: 600                         # random (fixed seed) subset of the validation scans
+
+paths:
+  stu: data/stu                                # STU "dataset/data" folder (train/, validation/, test/)
+  processed: data/processed                    # output of datasets/preprocessing/build_database.py
+  shapenet: data/ShapeNetCore.v2
+  coda_train: data/coda_objects/train          # 24 CODa object categories used as training outliers
+  coda_val: data/coda_objects/val              # 7 held-out CODa categories used for validation
+
+data:
+  label_config: conf/semantic-kitti_anomalies.yaml
+  ignore_label: 255
+  add_distance: true
+  in_channels: 2
+  num_labels: 19
+  min_stuff_cls_id: 9
+  min_points: 50
+  class_names: ['car', 'bicycle', 'motorcycle', 'truck', 'other-vehicle', 'person', 'bicyclist', 'motorcyclist', 'road', 'parking', 'sidewalk', 'other-ground', 'building', 'fence', 'vegetation', 'trunk', 'terrain', 'pole', 'traffic-sign', 'anomaly']
+  pin_memory: true
+  num_workers: 6
+  batch_size: 3                                # per GPU (the paper model was trained on 2 GPUs)
+  test_batch_size: 1
+  voxel_size: 0.05
+
+  train_dataset:
+    _target_: datasets.lidar_outlier_exposure.LidarOutlierExposureDataset
+    data_dir: ${paths.processed}
+    config_path: ${data.label_config}
+    mode: train
+    coda_dir: ${paths.coda_train}
+    max_anomalies_per_scene: 15
+    shapenet_dir: ${paths.shapenet}
+    add_distance: ${data.add_distance}
+    ignore_label: ${data.ignore_label}
+    volume_augmentations_path: conf/augmentation/volumentations_aug.yaml
+
+  validation_dataset:
+    _target_: datasets.lidar_outlier_exposure.LidarOutlierExposureDataset
+    data_dir: ${paths.processed}
+    config_path: ${data.label_config}
+    mode: validation
+    coda_dir: ${paths.coda_val}
+    max_anomalies_per_scene: 2
+    shapenet_dir: null
+    add_distance: ${data.add_distance}
+    ignore_label: ${data.ignore_label}
+    volume_augmentations_path: null
+
+  test_dataset:
+    _target_: datasets.lidar_eval.LidarEvalDataset
+    data_dir: ${paths.stu}/test                # STU validation sequences (split "test" in the label config)
+    config_path: ${data.label_config}
+    add_distance: ${data.add_distance}
+    ignore_label: ${data.ignore_label}
+
+  train_dataloader:
+    _target_: torch.utils.data.DataLoader
+    shuffle: true
+    pin_memory: ${data.pin_memory}
+    num_workers: ${data.num_workers}
+    batch_size: ${data.batch_size}
+  validation_dataloader:
+    _target_: torch.utils.data.DataLoader
+    shuffle: false
+    pin_memory: ${data.pin_memory}
+    num_workers: ${data.num_workers}
+    batch_size: ${data.test_batch_size}
+  test_dataloader:
+    _target_: torch.utils.data.DataLoader
+    shuffle: false
+    pin_memory: ${data.pin_memory}
+    num_workers: ${data.num_workers}
+    batch_size: ${data.test_batch_size}
+
+  train_collation:
+    _target_: datasets.utils.VoxelizeCollate
+    ignore_label: ${data.ignore_label}
+    voxel_size: ${data.voxel_size}
+  validation_collation:
+    _target_: datasets.utils.VoxelizeCollate
+    ignore_label: ${data.ignore_label}
+    voxel_size: ${data.voxel_size}
+  test_collation:
+    _target_: datasets.utils.VoxelizeCollate
+    ignore_label: ${data.ignore_label}
+    voxel_size: ${data.voxel_size}
+
+model:
+  _target_: models.Mask4Former3D
+  backbone:
+    _target_: models.Res16UNet34C
+    config:
+      dialations: [1, 1, 1, 1]
+      conv1_kernel_size: 5
+      bn_momentum: 0.02
+    in_channels: ${data.in_channels}
+    out_channels: ${data.num_labels}
+  num_queries: 100
+  num_heads: 8
+  num_decoders: 3
+  num_levels: 4
+  sample_sizes: [4000, 8000, 16000, 32000]
+  mask_dim: 128
+  dim_feedforward: 1024
+  num_labels: ${data.num_labels}
+
+matcher:
+  _target_: models.matcher.HungarianMatcher
+  cost_class: 2.0
+  cost_mask: 5.0
+  cost_dice: 2.0
+  cost_box: 5.0
+
+loss:
+  weight_contrastive: 15.0                     # weight of the outlier-exposure BCE loss
+  eos_coef: 0.1
+  anomaly_class_id: 19                         # training id of the pasted outliers
+  ohem_frac: 0.3
+  ohem_min_k: 512
+  distance_weight_min: 1.0
+  distance_weight_max: 2.0
+  distance_weight_linear_end: 55.0             # meters
+
+metric:
+  _target_: models.metrics.PanopticEval
+  n_classes: ${data.num_labels}
+  ignore_label: ${data.ignore_label}
+  min_points: ${data.min_points}
+
+optimizer:
+  _target_: torch.optim.AdamW
+  lr: 0.00005
+
+scheduler:
+  scheduler:
+    _target_: torch.optim.lr_scheduler.OneCycleLR
+    max_lr: ${optimizer.lr}
+    epochs: ${trainer.max_epochs}
+    steps_per_epoch: -1                        # set at runtime to len(train_dataloader)
+  pytorch_lightning_params:
+    interval: step
+
+trainer:
+  max_epochs: 42                               # resumes from epoch 29 of the STU checkpoint -> 12 epochs
+  val_check_interval: 1000
+  num_sanity_val_steps: 4
+
+callbacks:
+  - _target_: pytorch_lightning.callbacks.ModelCheckpoint
+    monitor: val_aupr
+    save_last: false
+    save_top_k: 3
+    mode: max
+    dirpath: ${general.save_dir}
+    filename: "{epoch}-{val_aupr:.3f}"
+    every_n_train_steps: null
+    every_n_epochs: 1
+    save_on_train_epoch_end: false
+  - _target_: pytorch_lightning.callbacks.LearningRateMonitor
+
+logging:
+  - _target_: pytorch_lightning.loggers.tensorboard.TensorBoardLogger
+    name: ${general.experiment_name}
+    save_dir: ${general.save_dir}
+
+hydra:
+  run:
+    dir: saved/hydra_logs/${now:%Y-%m-%d}/${now:%H-%M-%S}

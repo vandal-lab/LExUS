@@ -1,0 +1,98 @@
+# Evaluation of the LExUS model trained on SemanticKITTI without the 'other-vehicle' class
+# (other-vehicle, bus and on-rails are treated as unknown) on SemanticKITTI sequence 08.
+# Test only:
+#   python main.py --config-name lexus_kitti_other_vehicle general.mode=test \
+#       general.ckpt_path=checkpoints/lexus_kitti_other_vehicle.ckpt
+
+general:
+  mode: test
+  seed: 3
+  ckpt_path: checkpoints/lexus_kitti_other_vehicle.ckpt
+  experiment_name: kitti_other_vehicle_${now:%Y-%m-%d_%H%M%S}
+  save_dir: saved/${general.experiment_name}
+  val_num_samples: 600
+
+paths:
+  stu: data/stu
+
+data:
+  label_config: conf/semantic-kitti_no_other_vehicle.yaml
+  ignore_label: 255
+  add_distance: true
+  in_channels: 2
+  num_labels: 18
+  min_stuff_cls_id: 8
+  min_points: 50
+  class_names: ['car', 'bicycle', 'motorcycle', 'truck', 'person', 'bicyclist', 'motorcyclist', 'road', 'parking', 'sidewalk', 'other-ground', 'building', 'fence', 'vegetation', 'trunk', 'terrain', 'pole', 'traffic-sign', 'anomaly']
+  pin_memory: true
+  num_workers: 6
+  test_batch_size: 1
+  voxel_size: 0.05
+
+  test_dataset:
+    _target_: datasets.lidar_eval.LidarEvalDataset
+    data_dir: ${paths.stu}/validation          # SemanticKITTI sequence 08
+    config_path: ${data.label_config}
+    add_distance: ${data.add_distance}
+    ignore_label: ${data.ignore_label}
+  test_dataloader:
+    _target_: torch.utils.data.DataLoader
+    shuffle: false
+    pin_memory: ${data.pin_memory}
+    num_workers: ${data.num_workers}
+    batch_size: ${data.test_batch_size}
+  test_collation:
+    _target_: datasets.utils.VoxelizeCollate
+    ignore_label: ${data.ignore_label}
+    voxel_size: ${data.voxel_size}
+
+model:
+  _target_: models.Mask4Former3D
+  backbone:
+    _target_: models.Res16UNet34C
+    config:
+      dialations: [1, 1, 1, 1]
+      conv1_kernel_size: 5
+      bn_momentum: 0.02
+    in_channels: ${data.in_channels}
+    out_channels: ${data.num_labels}
+  num_queries: 100
+  num_heads: 8
+  num_decoders: 3
+  num_levels: 4
+  sample_sizes: [4000, 8000, 16000, 32000]
+  mask_dim: 128
+  dim_feedforward: 1024
+  num_labels: ${data.num_labels}
+
+matcher:
+  _target_: models.matcher.HungarianMatcher
+  cost_class: 2.0
+  cost_mask: 5.0
+  cost_dice: 2.0
+  cost_box: 5.0
+
+loss:
+  weight_contrastive: 15.0
+  eos_coef: 0.1
+  anomaly_class_id: 18
+  ohem_frac: 0.3
+  ohem_min_k: 512
+  distance_weight_min: 1.0
+  distance_weight_max: 2.0
+  distance_weight_linear_end: 55.0
+
+metric:
+  _target_: models.metrics.PanopticEval
+  n_classes: ${data.num_labels}
+  ignore_label: ${data.ignore_label}
+  min_points: ${data.min_points}
+
+logging:
+  - _target_: pytorch_lightning.loggers.tensorboard.TensorBoardLogger
+    name: ${general.experiment_name}
+    save_dir: ${general.save_dir}
+
+hydra:
+  run:
+    dir: saved/hydra_logs/${now:%Y-%m-%d}/${now:%H-%M-%S}

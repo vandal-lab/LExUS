@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+saved/
+outputs/
+data/*
+!data/.gitkeep
+checkpoints/*.ckpt
+detection_metrics*.json
+object_metrics*.json
+panoptic_metrics*.json
+.hydra/
+train_ddp_process_*.log
